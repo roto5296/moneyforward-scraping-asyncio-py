@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import datetime
 import json
@@ -7,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any, TypeAlias, TypeGuard
 
 import aiohttp
+import lxml.html
 from bs4 import BeautifulSoup as BS
 from bs4 import Tag
 
@@ -15,6 +17,35 @@ from .exceptions import (DataDoesNotExist, FetchTimeout, LoginFailed,
                          MFScraptingError, NeedOTP)
 
 Account: TypeAlias = tuple[str] | tuple[str, str]
+
+_LIST_BODY_RE = re.compile(r'\$\("\.list_body"\)\.append\((.*?)\);')
+
+
+# get() と get_category() は数 MB の HTML を読むため、BeautifulSoup ではなく lxml で読む
+# （BeautifulSoup では ARM の NAS で 1 か月分の明細に約 20 秒かかっていた）。
+# 結果は以前の BeautifulSoup（html.parser）の実装と同じにしている。
+def _cls(name: str) -> str:
+    """CSS の .name と同じ条件の XPath。"""
+    return f"contains(concat(' ', normalize-space(@class), ' '), ' {name} ')"
+
+
+def _first(element: Any, xpath: str) -> Any:
+    found = element.xpath(xpath)
+    if not found:
+        raise MFScraptingError
+    return found[0]
+
+
+def _text(element: Any) -> str:
+    """BeautifulSoup の .text と同じ（子孫の文字をすべてつなげ、改行を消す）。"""
+    return element.text_content().replace("\n", "")
+
+
+def _attr(element: Any, name: str) -> str:
+    value = element.get(name)
+    if value is None:
+        raise MFScraptingError
+    return value
 
 
 def is_Account(x: Any) -> TypeGuard[Account]:
@@ -307,66 +338,55 @@ class MFScraper:
             "account_id_hash": "",
         }
         text = await self._post("https://moneyforward.com/cf/fetch", post_data, True)
-        search_result = re.search(r'\$\("\.list_body"\)\.append\((.*?)\);', text)
+        search_result = _LIST_BODY_RE.search(text)
         if search_result is None:
             raise DataDoesNotExist
-        html = search_result.group(1)
-        html = eval(html).replace("\\", "")
-        soup = BS(html, "html.parser")
-        trs = soup.select("tr")
+        html = ast.literal_eval(search_result.group(1)).replace("\\", "")
+        del text
+        doc = lxml.html.document_fromstring(html)
         ret: list[MFTransaction] = []
-        for tr in trs:
-            if "icon-ban-circle" in str(tr):
+        for tr in doc.xpath("//tr"):
+            if "icon-ban-circle" in lxml.html.tostring(tr, encoding="unicode", with_tail=False):
                 continue
-            transaction_id = int(str(tr["id"]).replace("js-transaction-", ""))
-            if (tmp := tr.select_one("td.date")) is None:
-                raise MFScraptingError
-            td_date = tmp.text.replace("\n", "")
+            transaction_id = int(_attr(tr, "id").replace("js-transaction-", ""))
+            td_date = _text(_first(tr, f".//td[{_cls('date')}]"))
             date = datetime.date(year, int(td_date[0:2]), int(td_date[3:5]))
-            if (tmp := tr.select_one("td.amount")) is None:
-                raise MFScraptingError
-            td_amount = tmp.text.replace("\n", "")
+            td_amount = _text(_first(tr, f".//td[{_cls('amount')}]"))
             is_transfer = "振替" in td_amount
             amount = int(re.sub("[^0-9-]", "", td_amount))
-            if (td_calc := tr.select_one("td.calc[style]")) is None:
-                raise MFScraptingError
-            for sel in td_calc.select("select"):
-                sel.clear()
+            td_calc = _first(tr, f".//td[{_cls('calc')}][@style]")
+            # <select> の中身（選択肢の文字）を消してから口座名を読む
+            for select in td_calc.xpath(".//select"):
+                select.text = None
+                for child in list(select):
+                    select.remove(child)  # 子の後ろの文字も一緒に消える
+            title = _attr(td_calc, "title")
             if is_transfer:
-                if (tmp := td_calc.select_one("div.transfer_account_box")) is None:
-                    raise MFScraptingError
-                if (to := tmp.extract()) is None:
-                    raise MFScraptingError
-                acs = [td_calc.text.replace("\n", ""), to.text.replace("\n", "")]
-                subacs = str(td_calc["title"]).split("から")
+                to = _first(td_calc, f".//div[{_cls('transfer_account_box')}]")
+                to_text = _text(to)
+                to.drop_tree()  # 後ろの文字は残す
+                acs = [_text(td_calc), to_text]
+                subacs = title.split("から")
                 subacs[0] = subacs[0].replace(acs[0], "", 1).strip()
                 subacs[1] = subacs[1].replace(acs[1], "", 1).replace("への振替", "").strip()
-                account = (
+                account: Account | tuple[Account, Account] = (
                     (acs[0], subacs[0]) if subacs[0] != "" else (acs[0],),
                     (acs[1], subacs[1]) if subacs[1] != "" else (acs[1],),
                 )
             else:
-                ac = td_calc.text.replace("\n", "")
-                subac = str(td_calc["title"]).replace(ac, "", 1).strip()
+                ac = _text(td_calc)
+                subac = title.replace(ac, "", 1).strip()
                 account = (ac, subac) if subac != "" else (ac,)
-            if (tdlctg := tr.select_one("td.lctg")) is None:
-                raise MFScraptingError
-            if (tdmctg := tr.select_one("td.mctg")) is None:
-                raise MFScraptingError
-            if (tdcontent := tr.select_one("td.content")) is None:
-                raise MFScraptingError
-            if (tdmemo := tr.select_one("td.memo")) is None:
-                raise MFScraptingError
             ret.append(
                 MFTransaction(
                     transaction_id,
                     date,
                     abs(amount) if is_transfer else amount,
                     account,
-                    tdlctg.text.replace("\n", ""),
-                    tdmctg.text.replace("\n", ""),
-                    tdcontent.text.replace("\n", ""),
-                    tdmemo.text.replace("\n", ""),
+                    _text(_first(tr, f".//td[{_cls('lctg')}]")),
+                    _text(_first(tr, f".//td[{_cls('mctg')}]")),
+                    _text(_first(tr, f".//td[{_cls('content')}]")),
+                    _text(_first(tr, f".//td[{_cls('memo')}]")),
                 )
             )
         ret = sorted(ret, reverse=True)
@@ -417,20 +437,21 @@ class MFScraper:
             self: MFScraper,
         ) -> dict[tuple[str, str, str], dict[str, int]]:
             ret = await self._get("https://moneyforward.com/cf")
-            soup = BS(ret, "html.parser")
+            doc = lxml.html.document_fromstring(ret)
+            del ret
             categories: dict[tuple[str, str, str], dict[str, int]] = {}
-            css_list = ["ul.dropdown-menu.main_menu.plus", "ul.dropdown-menu.main_menu.minus"]
-            keys = ["plus", "minus"]
-            for css, key in zip(css_list, keys):
-                c_pm = soup.select_one(css)
+            for key in ["plus", "minus"]:
+                c_pm = doc.xpath(
+                    f"//ul[{_cls('dropdown-menu')}][{_cls('main_menu')}][{_cls(key)}]"
+                )
                 if c_pm:
-                    for l_c in c_pm.select("li.dropdown-submenu"):
-                        tmp = l_c.select_one("a.l_c_name")
-                        lname = tmp.text if tmp else ""
-                        lid = int(str(tmp["id"])) if tmp else 0
-                        for m_c in l_c.select("a.m_c_name"):
-                            mname = m_c.text
-                            mid = int(str(m_c["id"])) if m_c else 0
+                    for l_c in c_pm[0].xpath(f".//li[{_cls('dropdown-submenu')}]"):
+                        tmp = l_c.xpath(f".//a[{_cls('l_c_name')}]")
+                        lname = tmp[0].text_content() if tmp else ""
+                        lid = int(_attr(tmp[0], "id")) if tmp else 0
+                        for m_c in l_c.xpath(f".//a[{_cls('m_c_name')}]"):
+                            mname = m_c.text_content()
+                            mid = int(_attr(m_c, "id"))
                             categories.update({(key, lname, mname): {"lid": lid, "mid": mid}})
             return categories
 
